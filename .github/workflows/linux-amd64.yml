@@ -1,0 +1,92 @@
+name: Linux amd64 build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "fix/prime-offload"
+
+permissions:
+  contents: read
+
+env:
+  XMAKE_MIN_VERSION: "3.1.1"
+  BUILD_IMAGE: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
+
+jobs:
+  build:
+    name: Build Linux amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
+      options: --user root
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+          cache-key: ${{ env.BUILD_IMAGE }}
+
+      - name: Verify Linux build image
+        shell: bash
+        env:
+          EXPECTED_ARCH: amd64
+        run: EXPECTED_RUST_VERSION="${BUILD_IMAGE##*-rust}" bash docker/linux-build/verify-build-image.sh
+
+      - name: Ensure Linux desktop build dependencies
+        shell: bash
+        run: |
+          desktop_modules=(dbus-1 'libsystemd >= 245' fribidi libdrm fuse fuse3 wayland-client xkbcommon atspi-2)
+          if ! pkg-config --exists "${desktop_modules[@]}"; then
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              libdbus-1-dev libsystemd-dev libfribidi-dev libdrm-dev libfuse-dev libfuse3-dev \
+              libwayland-dev libxkbcommon-dev libatspi2.0-dev
+            rm -rf /var/lib/apt/lists/*
+          fi
+          if [[ ! -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h ||
+                ! -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h ]]; then
+            install-crossdesk-pipewire-sdk
+          fi
+          pkg-config --exists "${desktop_modules[@]}"
+          test -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h
+          test -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h
+
+      - name: Resolve desktop version
+        id: version
+        shell: bash
+        run: echo "value=$(python3 scripts/version.py show desktop --field version)" >> "$GITHUB_OUTPUT"
+
+      - name: Build CrossDesk
+        env:
+          CUDA_PATH: /usr/local/cuda
+          XMAKE_GLOBALDIR: /data
+          LEGAL_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          xmake f -v --CROSSDESK_VERSION=${LEGAL_VERSION} --USE_CUDA=true --USE_WAYLAND=true \
+            --cc=gcc-10 --cxx=g++-10 --root -y
+          xmake b -vy --root crossdesk
+
+      - name: Package
+        env:
+          LEGAL_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          chmod +x ./apps/desktop/scripts/linux/pkg_amd64.sh
+          ./apps/desktop/scripts/linux/pkg_amd64.sh "${LEGAL_VERSION}"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-linux-amd64-${{ steps.version.outputs.value }}
+          path: |
+            crossdesk-linux-amd64-*.deb
+            crossdesk-virtual-desktop-xfce-linux-amd64-*.deb
+          if-no-files-found: error
+          retention-days: 14
